@@ -12,6 +12,10 @@ the cross-sectional median trend (more cash when the whole board falls),
 cuts positions down 4.5% from cost or 6% from their peak, shrinks buys that
 would move a thin pool, and rebalances on a schedule past a dead-band so
 fees do not eat the edge. Early bars seed a small diversified basket.
+Robustness guards: only symbols with a fresh bar this batch can be bought
+(stale holdings are held, not traded on old prices), zero-depth pools are
+skipped, extreme gaps are winsorised in the scoring, and a portfolio
+drawdown past 8% from the equity peak shrinks all targets.
 Paper money only; no network, no clock, no randomness — the same bars
 always produce byte-identical orders.
 

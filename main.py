@@ -47,6 +47,8 @@ class TideGuard:
         self.cooldown_until = {}  # symbol -> first seq it may be bought again
         self.orders_sent = 0
         self.seeded = False
+        self.fresh = set()      # symbols with a valid bar in the latest batch
+        self.peak_equity = None  # highest scored-phase equity (drawdown guard)
 
     # -- indicator helpers ----------------------------------------------------
     @staticmethod
@@ -72,7 +74,9 @@ class TideGuard:
         window = prices[-(bars + 1):]
         if len(window) < 4:
             return 0.0
-        rets = [math.log(b / a) for a, b in zip(window, window[1:]) if a > 0 and b > 0]
+        # Winsorise: one gap/bad print must not read as permanent volatility.
+        rets = [max(-0.30, min(0.30, math.log(b / a)))
+                for a, b in zip(window, window[1:]) if a > 0 and b > 0]
         if len(rets) < 3:
             return 0.0
         mean = sum(rets) / len(rets)
@@ -91,9 +95,12 @@ class TideGuard:
         if not parts:
             return None
         total_weight = sum(w for _, w in parts)
-        momentum = sum(r * w for r, w in parts) / total_weight
+        # Clip each horizon: a single extreme gap still counts as strong
+        # momentum, but cannot outrank every steady trend by 5x and take
+        # maximum weight on what may be one unrepeatable print.
+        momentum = sum(max(-0.40, min(0.40, r)) * w for r, w in parts) / total_weight
         fast, slow = self._ema(prices, 8), self._ema(prices, 21)
-        trend = (fast / slow - 1.0) if fast and slow else 0.0
+        trend = max(-0.20, min(0.20, fast / slow - 1.0)) if fast and slow else 0.0
         return momentum + 0.5 * trend - 0.35 * self._volatility(prices)
 
     def _trend_ok(self, symbol):
@@ -107,8 +114,13 @@ class TideGuard:
     # -- target portfolio -------------------------------------------------------
     def _targets(self, state):
         """Map symbol -> target weight of equity for this batch."""
-        symbols = sorted(state.symbols)
-        longest = max((len(self.history.get(s, [])) for s in symbols), default=0)
+        # Only symbols with a valid bar in this batch may be bought or
+        # ranked: a halted/gapping symbol's last close is not a signal,
+        # and an order on it would fill at an unknown reopening price.
+        symbols = sorted(s for s in state.symbols if s in self.fresh)
+        if not symbols:
+            return {}
+        longest = max((len(p) for p in self.history.values()), default=0)
 
         # Seed phase: not enough history for indicators. Rank by whatever
         # drift exists so far and spread a modest basket; stops still apply.
@@ -153,7 +165,12 @@ class TideGuard:
         # Regime: median 12h return across the board sets total exposure.
         med_source = sorted(r for s in symbols
                               if (r := self._ret(self.history.get(s, []), 12)) is not None)
-        median12 = med_source[len(med_source) // 2] if med_source else 0.0
+        if med_source:
+            mid = len(med_source) // 2
+            median12 = (med_source[mid] if len(med_source) % 2
+                        else 0.5 * (med_source[mid - 1] + med_source[mid]))
+        else:
+            median12 = 0.0
         exposure = 0.75 if median12 > 0 else (0.55 if median12 > -0.02 else 0.30)
 
         # Weight by score, then cap each name and hand the excess to cash
@@ -175,6 +192,7 @@ class TideGuard:
         # Fold this batch's bars into history. A symbol absent from a batch
         # (a gap) simply gets no new point; stale prices are never reused
         # as if they were fresh, and non-positive closes are ignored.
+        self.fresh = set()
         for bar in batch.get("bars", []):
             symbol = bar.get("symbol")
             info = state.symbols.get(symbol)
@@ -182,10 +200,17 @@ class TideGuard:
                 continue
             try:
                 close = int(bar["c"]) / (10 ** info["price_scale"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             if close > 0 and math.isfinite(close):
-                self.history.setdefault(symbol, []).append(close)
+                hist = self.history.setdefault(symbol, [])
+                hist.append(close)
+                # Indicators look back at most 24 bars (EMA21 converges far
+                # sooner than 120), so cap history: a multi-thousand-bar
+                # replay stays linear-time instead of rescanning everything.
+                if len(hist) > 120:
+                    del hist[:-120]
+                self.fresh.add(symbol)
                 if symbol in state.positions:
                     self.peak[symbol] = max(self.peak.get(symbol, close), close)
 
@@ -196,7 +221,18 @@ class TideGuard:
         min_notional = int(state.hello["fees"]["min_notional_quote_units"])
         min_trade = max(min_notional, equity // 200)  # at least 0.5% of equity
         targets = self._targets(state)
+        # Portfolio drawdown guard: per-name stops do not stop several
+        # positions bleeding together. Past 8% from the scored-phase
+        # equity peak, shrink every target (trims follow on rebalance
+        # bars, stops stay immediate); past 12%, shrink harder. This
+        # keeps a bad regime from compounding toward the 25% DD limit.
+        self.peak_equity = max(self.peak_equity or equity, equity)
+        drawdown = 1.0 - equity / self.peak_equity
+        if drawdown > 0.08:
+            scale = 0.55 if drawdown <= 0.12 else 0.30
+            targets = {s: w * scale for s, w in targets.items()}
         orders = []
+        effects = []  # (symbol, clear_peak, peak_price) per order, post-cap
         # Churn control, learned from ranging-market smoke tests: hourly
         # rank flips otherwise round-trip positions for fees. In the ranked
         # phase, ordinary rebalances happen every REBALANCE_EVERY bars;
@@ -216,6 +252,8 @@ class TideGuard:
                         and prices[-1] < peak * (1.0 - TRAIL_STOP))
             score = self._score(symbol)
             broken = score is not None and score < -0.03 and len(prices) >= 7
+            if symbol not in self.fresh and pnl > STOP_LOSS:
+                continue  # stale bar: hold; one missing bar is not an exit
             if pnl <= STOP_LOSS or trailing or broken:
                 target = 0.0
             else:
@@ -234,9 +272,7 @@ class TideGuard:
             if qty > 0:
                 orders.append({"side": "sell", "symbol": symbol, "qty": qty,
                                "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                self.cooldown_until[symbol] = state.seq + COOLDOWN_BARS
-                if target == 0.0:
-                    self.peak.pop(symbol, None)
+                effects.append((symbol, target == 0.0, None))
 
         # Buys spend only cash already in hand: a sell in this same reply
         # does not fund a buy, per the harness market model.
@@ -251,6 +287,10 @@ class TideGuard:
             gap = targets[symbol] - current
             if gap <= BUY_BAND:
                 continue
+            depths = state.depth_at(symbol)
+            if not depths or any(d <= 0 for d in depths):
+                continue  # zero/absent pool depth: untradeable, and the
+                          # impact model would divide by that zero
             amount = int(gap * equity)
             amount = min(amount, cash * 98 // 100, state.weight_room(symbol))
             # Pool-impact guard: if this size would move the pool more than
@@ -265,10 +305,8 @@ class TideGuard:
                            "notional_quote_units": amount,
                            "max_slippage_bps": BUY_SLIPPAGE_BPS})
             cash -= amount
-            self.cooldown_until[symbol] = state.seq + COOLDOWN_BARS
             prices = self.history.get(symbol, [])
-            if prices:
-                self.peak[symbol] = max(self.peak.get(symbol, prices[-1]), prices[-1])
+            effects.append((symbol, False, prices[-1] if prices else None))
 
         # Guardrail insurance: the contest needs at least 8 trades. If the
         # market has been so quiet that few orders went out by bar 42 of
@@ -285,7 +323,7 @@ class TideGuard:
                 if qty > 0 and state.value(weakest, qty) >= min_trade:
                     orders.append({"side": "sell", "symbol": weakest, "qty": qty,
                                    "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                    self.cooldown_until[weakest] = state.seq + COOLDOWN_BARS
+                    effects.append((weakest, False, None))
             elif targets and state.cash >= min_trade:
                 best = max(sorted(targets), key=lambda s: targets[s])
                 amount = min(state.cash // 10, state.weight_room(best))
@@ -293,10 +331,19 @@ class TideGuard:
                     orders.append({"side": "buy", "symbol": best,
                                    "notional_quote_units": amount,
                                    "max_slippage_bps": BUY_SLIPPAGE_BPS})
-                    self.cooldown_until[best] = state.seq + COOLDOWN_BARS
+                    effects.append((best, False, None))
 
         cap = int(state.hello["caps"]["max_orders_per_bar"])
         orders = orders[:cap]
+        # Cooldowns/peak-clearing only for orders actually sent: an order
+        # dropped by the per-bar cap never traded, so it must not block
+        # its symbol for COOLDOWN_BARS or erase its trailing-stop peak.
+        for symbol, clear_peak, peak_price in effects[:cap]:
+            self.cooldown_until[symbol] = state.seq + COOLDOWN_BARS
+            if clear_peak:
+                self.peak.pop(symbol, None)
+            if peak_price is not None:
+                self.peak[symbol] = max(self.peak.get(symbol, peak_price), peak_price)
         self.orders_sent += len(orders)
         return orders
 
